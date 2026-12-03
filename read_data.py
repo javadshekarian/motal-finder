@@ -1,33 +1,12 @@
+import numpy as np
 
-from pathlib import Path
+data = np.fromfile("BASE.bin", dtype="<u2")
 
-FILE = Path("TEST.bin")
-SAMPLES = 16
-FRAME_SIZE = 32
+zero_indices = np.where(data == 0)[0]
 
-data = FILE.read_bytes()
+print("Total samples:", len(data))
+print("Zero samples:", len(zero_indices))
 
-print(f"File size: {len(data)} bytes")
-print(f"Frames: {len(data) // FRAME_SIZE}\n")
-
-for frame_num in range(len(data) // FRAME_SIZE):
-    frame = data[
-        frame_num * FRAME_SIZE:
-        (frame_num + 1) * FRAME_SIZE
-    ]
-
-    values = []
-
-    for i in range(SAMPLES):
-        hi = frame[i * 2]
-        lo = frame[i * 2 + 1]
-
-        index = hi >> 4
-        adc = ((hi & 0x0F) << 8) | lo
-
-        values.append(adc)
-
-    print(
-        f"Frame {frame_num:03d}: "
-        + " ".join(f"{v:4d}" for v in values)
-    )
+if len(zero_indices):
+    print("First zero index:", zero_indices[0])
+    print("Last samples:", data[-30:])
