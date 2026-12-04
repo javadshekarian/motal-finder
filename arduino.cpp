@@ -1,28 +1,50 @@
 
 #include <SPI.h>
 
-#define ADC_CS 10
+const byte ADC_CS = 10;
+
+const float ADC_VREF = 5.00;
 
 void setup() {
+  Serial.begin(115200);
+
   pinMode(ADC_CS, OUTPUT);
   digitalWrite(ADC_CS, HIGH);
 
   SPI.begin();
-  SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
+  SPI.beginTransaction(
+    SPISettings(1000000, MSBFIRST, SPI_MODE0)
+  );
 
-  Serial.begin(1000000);
+  Serial.println("ADC121S021 Test Started");
+}
+
+uint16_t readADC() {
+  digitalWrite(ADC_CS, LOW);
+  delayMicroseconds(1);
+
+  uint16_t frame = SPI.transfer16(0x0000);
+
+  digitalWrite(ADC_CS, HIGH);
+  delayMicroseconds(10);
+
+  return (frame >> 1) & 0x0FFF;
 }
 
 void loop() {
-  digitalWrite(ADC_CS, LOW);
+  uint16_t raw = readADC();
 
-  uint16_t raw = SPI.transfer(0);
-  raw = (raw << 8) | SPI.transfer(0);
+  float voltage = raw * ADC_VREF / 4096.0;
 
-  digitalWrite(ADC_CS, HIGH);
+  Serial.print("ADC: ");
+  Serial.print(raw);
 
-  uint16_t sample = raw & 0x0FFF;
+  Serial.print(" / 4095");
 
-  Serial.write((uint8_t)(sample & 0xFF));
-  Serial.write((uint8_t)(sample >> 8));
+  Serial.print("    Voltage: ");
+  Serial.print(voltage, 4);
+
+  Serial.println(" V");
+
+  delay(100);
 }
