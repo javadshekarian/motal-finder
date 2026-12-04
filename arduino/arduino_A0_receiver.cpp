@@ -72,6 +72,7 @@ void setup()
     ADMUX = _BV(REFS0);
     DIDR0 |= _BV(ADC0D);
     ADCSRB = 0;
+    
     ADCSRA =
         _BV(ADEN)  |
         _BV(ADPS2) |
