@@ -1302,7 +1302,7 @@
     (property "Reference" "R3" (id 0) (at 157.48 81.2799 0)
       (effects (font (size 1.27 1.27)) (justify left))
     )
-    (property "Value" "100kΩ" (id 1) (at 157.48 83.8199 0)
+    (property "Value" "50kΩ" (id 1) (at 157.48 83.8199 0)
       (effects (font (size 1.27 1.27)) (justify left))
     )
     (property "Footprint" "" (id 2) (at 153.162 82.55 90)
@@ -1429,7 +1429,7 @@
     (in_bom yes) (on_board yes)
     (uuid ba557d87-1065-438c-953b-fef53fcba0f7)
     (property "Reference" "R5" (id 0) (at 163.83 80.01 90))
-    (property "Value" "10kΩ" (id 1) (at 165 82.55 90))
+    (property "Value" "3kΩ" (id 1) (at 165 82.55 90))
     (property "Footprint" "" (id 2) (at 163.83 88.138 90)
       (effects (font (size 1.27 1.27)) hide)
     )
@@ -1523,7 +1523,7 @@
     (property "Reference" "R4" (id 0) (at 157.48 88.8999 0)
       (effects (font (size 1.27 1.27)) (justify left))
     )
-    (property "Value" "10kΩ" (id 1) (at 157.48 91.4399 0)
+    (property "Value" "3kΩ" (id 1) (at 157.48 91.4399 0)
       (effects (font (size 1.27 1.27)) (justify left))
     )
     (property "Footprint" "" (id 2) (at 153.162 90.17 90)
@@ -1578,13 +1578,13 @@
       (reference "R2") (unit 1) (value "10kΩ") (footprint "")
     )
     (path "/79e81eac-b77d-43b6-aae9-5587a55ed139"
-      (reference "R3") (unit 1) (value "100kΩ") (footprint "")
+      (reference "R3") (unit 1) (value "50kΩ") (footprint "")
     )
     (path "/ff70f5f1-7777-4b7f-a42b-79ad64cb0bf9"
-      (reference "R4") (unit 1) (value "10kΩ") (footprint "")
+      (reference "R4") (unit 1) (value "3kΩ") (footprint "")
     )
     (path "/ba557d87-1065-438c-953b-fef53fcba0f7"
-      (reference "R5") (unit 1) (value "10kΩ") (footprint "")
+      (reference "R5") (unit 1) (value "3kΩ") (footprint "")
     )
     (path "/f88f566c-222e-406b-b3b8-75df684e7c33"
       (reference "SW1") (unit 1) (value "POWER SWITCH") (footprint "")
