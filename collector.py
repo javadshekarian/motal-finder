@@ -1,60 +1,77 @@
+
 import os
 import sys
 import time
 import serial
 
-# Serial port configuration (update to match your system, e.g., "COM5" or "/dev/ttyUSB0")
-PORT = "COM3"
+PORT = "/dev/ttyACM0"
 BAUD_RATE = 2_000_000
 
-# Target capture size: 4 KiB = 4 * 1024 = 4096 bytes
-TARGET_BYTES = 4 * 1024
+FRAME_SIZE = 24
+TARGET_BYTES = 170 * FRAME_SIZE
+
 OUTPUT_FILE = "BASE.bin"
+READ_TIMEOUT = 2.0
 
 
-def collect_to_file(port: str, baudrate: int, total_bytes: int, output_path: str) -> None:
-    """Read `total_bytes` from a serial port and write them raw to `output_path`."""
-    buffer = bytearray()
+def collect_to_file():
+    received = 0
     start_time = time.perf_counter()
 
     try:
-        # timeout=2.0 prevents indefinite blocking if no bytes arrive from the MCU
-        with serial.Serial(port=port, baudrate=baudrate, timeout=2.0) as ser:
-            # Flush stale bytes that may already sit in the host/driver RX buffer
-            ser.reset_input_buffer()
-            print(f"Connected to {port} @ {baudrate} baud. Collecting {total_bytes} bytes...")
+        with serial.Serial(
+            port=PORT,
+            baudrate=BAUD_RATE,
+            timeout=READ_TIMEOUT
+        ) as ser:
 
-            while len(buffer) < total_bytes:
-                remaining = total_bytes - len(buffer)
-                # Read available chunk up to `remaining` so we never overshoot total_bytes
-                chunk = ser.read(remaining)
+            print(f"Connected: {PORT} @ {BAUD_RATE}")
+            print(f"Target: {TARGET_BYTES} bytes")
 
-                if chunk:
-                    buffer.extend(chunk)
-                    print(f"\rProgress: {len(buffer)} / {total_bytes} bytes", end="", flush=True)
-                else:
+            # Do not clear the input buffer.
+            # Opening the Uno serial port normally resets the board.
+
+            with open(OUTPUT_FILE, "wb") as output:
+
+                while received < TARGET_BYTES:
+
+                    remaining = TARGET_BYTES - received
+
+                    chunk = ser.read(min(1024, remaining))
+
+                    if not chunk:
+                        raise TimeoutError(
+                            f"No data received for {READ_TIMEOUT} seconds."
+                        )
+
+                    output.write(chunk)
+                    received += len(chunk)
+
                     print(
-                        f"\nWarning: Read timeout ({len(buffer)}/{total_bytes} bytes received so far)."
+                        f"\rReceived: {received}/{TARGET_BYTES}",
+                        end="",
+                        flush=True
                     )
 
-    except serial.SerialException as exc:
-        print(f"\nSerial error on {port}: {exc}", file=sys.stderr)
-        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nCollection interrupted.")
 
-    elapsed = time.perf_counter() - start_time
+    except (serial.SerialException, TimeoutError) as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
 
-    # Write exact binary payload to disk
-    with open(output_path, "wb") as f:
-        f.write(buffer)
+    finally:
+        elapsed = time.perf_counter() - start_time
 
-    abs_path = os.path.abspath(output_path)
-    print(f"\nSaved {len(buffer)} bytes to '{abs_path}' in {elapsed:.3f} s.")
+        if os.path.exists(OUTPUT_FILE):
+            actual_size = os.path.getsize(OUTPUT_FILE)
+        else:
+            actual_size = 0
+
+        print(f"\nReceived: {received} bytes")
+        print(f"Saved: {actual_size} bytes")
+        print(f"Elapsed: {elapsed:.3f} seconds")
+        print(f"File: {os.path.abspath(OUTPUT_FILE)}")
 
 
 if __name__ == "__main__":
-    collect_to_file(
-        port=PORT,
-        baudrate=BAUD_RATE,
-        total_bytes=TARGET_BYTES,
-        output_path=OUTPUT_FILE,
-    )
+    collect_to_file()
