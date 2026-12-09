@@ -1,283 +1,129 @@
+
+from pathlib import Path
 import numpy as np
 
-INPUT_FILE = "DATA.bin"
-OUTPUT_FILE = "METAL_MODEL.npz"
+INPUT_FILE = Path("model/BASE.bin")
+OUTPUT_NPZ = Path("model/BASE_model.npz")
+OUTPUT_CSV = Path("model/BASE_model.csv")
 
-PHASES = 64
-WAVEFORMS = 1005
+SAMPLE_COUNT = 16
+BYTES_PER_FRAME = 24
 
-COMPONENTS = 8
-
-VALIDATION_RATIO = 0.20
-THRESHOLD_PERCENTILE = 99.0
-
-EIGENVALUE_FLOOR = 1e-6
-
-
-data = np.fromfile(
-    INPUT_FILE,
-    dtype="<u2"
-).astype(np.float32)
-
-expected_samples = (
-    WAVEFORMS *
-    PHASES
-)
-
-print(
-    f"File samples:     {len(data)}"
-)
-
-print(
-    f"Expected samples: {expected_samples}"
-)
-
-if len(data) != expected_samples:
-
-    raise ValueError(
-        f"Invalid DATA.bin: expected "
-        f"{expected_samples} samples, "
-        f"but got {len(data)}"
-    )
-
-waves = data.reshape(
-    WAVEFORMS,
-    PHASES
-)
-
-np.random.seed(42)
-
-indices = np.random.permutation(
-    WAVEFORMS
-)
-
-waves = waves[indices]
-
-validation_count = int(
-    WAVEFORMS *
-    VALIDATION_RATIO
-)
-
-train_waves = waves[
-    :-validation_count
+FEATURES = [
+    "valid_count",
+    "mean",
+    "median",
+    "std",
+    "variance",
+    "min",
+    "max",
+    "range",
+    "min_diff",
+    "max_diff",
+    "min_count",
+    "max_count",
+    "p05",
+    "p95",
 ]
 
-validation_waves = waves[
-    -validation_count:
-]
 
-mean = np.mean(
-    train_waves,
-    axis=0
-)
+def load_base(path):
+    raw = np.fromfile(path, dtype=np.uint8)
+    if len(raw) % BYTES_PER_FRAME != 0:
+        raise ValueError(f"Invalid BASE.bin size: {len(raw)} bytes")
 
-centered_train = (
-    train_waves -
-    mean
-)
+    frames = raw.reshape(-1, BYTES_PER_FRAME)
+    data = np.empty((len(frames), SAMPLE_COUNT), dtype=np.float64)
 
-covariance = np.cov(
-    centered_train,
-    rowvar=False
-)
+    for i in range(0, SAMPLE_COUNT, 2):
+        j = (i // 2) * 3
 
-eigenvalues, eigenvectors = (
-    np.linalg.eigh(covariance)
-)
+        b0 = frames[:, j].astype(np.uint16)
+        b1 = frames[:, j + 1].astype(np.uint16)
+        b2 = frames[:, j + 2].astype(np.uint16)
 
-order = np.argsort(
-    eigenvalues
-)[::-1]
+        data[:, i] = (b0 << 4) | (b1 >> 4)
+        data[:, i + 1] = ((b1 & 0x0F) << 8) | b2
 
-eigenvalues = eigenvalues[
-    order
-]
-
-eigenvectors = eigenvectors[
-    :,
-    order
-]
-
-components = eigenvectors[
-    :,
-    :COMPONENTS
-]
-
-selected_eigenvalues = eigenvalues[
-    :COMPONENTS
-]
-
-selected_eigenvalues = np.maximum(
-    selected_eigenvalues,
-    EIGENVALUE_FLOOR
-)
+    data[data[:, 0] >= 4090, 0] = np.nan
+    return data
 
 
-def calculate_scores(
-    input_waves
-):
+def build_model(data):
+    matrix = []
+    column_names = []
 
-    centered = (
-        input_waves -
-        mean
-    )
+    for sample_index in range(SAMPLE_COUNT):
+        values = data[:, sample_index]
+        values = values[np.isfinite(values)]
 
-    latent = (
-        centered @
-        components
-    )
+        if len(values) == 0:
+            raise ValueError(f"No valid data for sample {sample_index}")
 
-    reconstructed = (
-        latent @
-        components.T
-    )
+        mean = np.mean(values)
+        minimum = np.min(values)
+        maximum = np.max(values)
+        std = np.std(values, ddof=1) if len(values) > 1 else 0.0
 
-    residual = (
-        centered -
-        reconstructed
-    )
+        stats = [
+            len(values),
+            mean,
+            np.median(values),
+            std,
+            np.var(values, ddof=1) if len(values) > 1 else 0.0,
+            minimum,
+            maximum,
+            maximum - minimum,
+            minimum - mean,
+            maximum - mean,
+            np.count_nonzero(values == minimum),
+            np.count_nonzero(values == maximum),
+            np.percentile(values, 5),
+            np.percentile(values, 95),
+        ]
 
-    q_score = np.sum(
-        residual * residual,
-        axis=1
-    )
-
-    t2_score = np.sum(
-        (
-            latent * latent
-        ) /
-        selected_eigenvalues,
-        axis=1
-    )
-
-    return (
-        q_score,
-        t2_score
-    )
-
-
-train_q, train_t2 = calculate_scores(
-    train_waves
-)
-
-validation_q, validation_t2 = calculate_scores(
-    validation_waves
-)
-
-q_threshold = float(
-    np.percentile(
-        validation_q,
-        THRESHOLD_PERCENTILE
-    )
-)
-
-t2_threshold = float(
-    np.percentile(
-        validation_t2,
-        THRESHOLD_PERCENTILE
-    )
-)
-
-combined_validation = np.maximum(
-    validation_q / max(q_threshold, 1e-12),
-    validation_t2 / max(t2_threshold, 1e-12)
-)
-
-combined_threshold = float(
-    np.percentile(
-        combined_validation,
-        THRESHOLD_PERCENTILE
-    )
-)
-
-explained_variance = float(
-    np.sum(selected_eigenvalues)
-    /
-    np.sum(
-        np.maximum(
-            eigenvalues,
-            EIGENVALUE_FLOOR
+        matrix.extend(stats)
+        column_names.extend(
+            f"T{sample_index:02d}_{feature}"
+            for feature in FEATURES
         )
+
+    return np.array([matrix]), np.array(column_names)
+
+
+def main():
+    data = load_base(INPUT_FILE)
+    matrix, column_names = build_model(data)
+
+    np.savez(
+        OUTPUT_NPZ,
+        matrix=matrix,
+        columns=column_names,
     )
-    * 100.0
-)
 
-
-np.savez(
-    OUTPUT_FILE,
-
-    mean=mean.astype(
-        np.float32
-    ),
-
-    components=components.astype(
-        np.float32
-    ),
-
-    eigenvalues=selected_eigenvalues.astype(
-        np.float32
-    ),
-
-    q_threshold=np.float32(
-        q_threshold
-    ),
-
-    t2_threshold=np.float32(
-        t2_threshold
-    ),
-
-    combined_threshold=np.float32(
-        combined_threshold
-    ),
-
-    phases=np.int32(
-        PHASES
-    ),
-
-    components_count=np.int32(
-        COMPONENTS
+    np.savetxt(
+        OUTPUT_CSV,
+        matrix,
+        delimiter=",",
+        header=",".join(column_names),
+        comments="",
+        fmt="%.6f",
     )
-)
+
+    print(f"Input frames : {len(data)}")
+    print(f"Sample count : {SAMPLE_COUNT}")
+    print(f"Model shape  : {matrix.shape}")
+    print(f"Features     : {len(column_names)}")
+    print(f"Saved        : {OUTPUT_NPZ}")
+    print(f"Saved        : {OUTPUT_CSV}")
+
+    print("\nMean values:")
+    for i in range(SAMPLE_COUNT):
+        print(
+            f"T{i:02d}: "
+            f"{matrix[0, i * len(FEATURES) + 1]:.3f}"
+        )
 
 
-print()
-print("MODEL CREATED")
-print("-------------")
-print(
-    f"Output:              {OUTPUT_FILE}"
-)
-print(
-    f"Waveforms:           {WAVEFORMS}"
-)
-print(
-    f"Training:            {len(train_waves)}"
-)
-print(
-    f"Validation:          {len(validation_waves)}"
-)
-print(
-    f"Phases:              {PHASES}"
-)
-print(
-    f"Components:          {COMPONENTS}"
-)
-print(
-    f"Explained variance:  {explained_variance:.4f}%"
-)
-print(
-    f"Q threshold:         {q_threshold:.6f}"
-)
-print(
-    f"T2 threshold:        {t2_threshold:.6f}"
-)
-print(
-    f"Combined threshold:  {combined_threshold:.6f}"
-)
-
-print()
-print("MEAN:")
-print(mean)
-
-print()
-print("EIGENVALUES:")
-print(selected_eigenvalues)
+if __name__ == "__main__":
+    main()
