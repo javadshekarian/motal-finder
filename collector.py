@@ -1,77 +1,71 @@
-
 import os
 import sys
 import time
 import serial
 
 PORT = "/dev/ttyACM0"
-BAUD_RATE = 2_000_000
+BAUD_RATE = 1_000_000
 
-FRAME_SIZE = 24
-TARGET_BYTES = 17000 * FRAME_SIZE
+PAYLOAD_SIZE = 24
+FRAME_END_MARKER = 0xA5
+FRAME_SIZE = PAYLOAD_SIZE + 1
 
-OUTPUT_FILE = "BASE.bin"
+TARGET_FRAMES = 17_000
+TARGET_BYTES = TARGET_FRAMES * PAYLOAD_SIZE
+
+OUTPUT_FILE = "Base.bin"
 READ_TIMEOUT = 2.0
 
+def read_exactly(ser, size):
+    data = bytearray()
+
+    while len(data) < size:
+        chunk = ser.read(size - len(data))
+
+        if not chunk:
+            if not data:
+                raise TimeoutError(
+                    f"No Data Received For {READ_TIMEOUT} Seconds."
+                )
+
+            raise TimeoutError(
+                f"Incomlete Frame: Receive {len(data)}/{size} Byte "
+                f"Before Timeout."
+            )
+
+        data.extend(chunk)
+
+    return bytes(data)
 
 def collect_to_file():
-    received = 0
+    received_frames = 0
+    received_bytes = 0
+
     start_time = time.perf_counter()
 
     try:
-        with serial.Serial(
+        while serial.Serial(
             port=PORT,
             baudrate=BAUD_RATE,
             timeout=READ_TIMEOUT
         ) as ser:
-
             print(f"Connected: {PORT} @ {BAUD_RATE}")
-            print(f"Target: {TARGET_BYTES} bytes")
-
-            # Do not clear the input buffer.
-            # Opening the Uno serial port normally resets the board.
+            print(f"Frame size: {FRAME_SIZE} bytes")
+            print(f"Payload size: {PAYLOAD_SIZE} bytes")
+            print(f"End marker: 0x{FRAME_END_MARKER:02X}")
+            print(f"Target: {TARGET_FRAMES} frames")
+            print(f"Output size: {TARGET_BYTES} bytes")
 
             with open(OUTPUT_FILE, "wb") as output:
-
-                while received < TARGET_BYTES:
-
-                    remaining = TARGET_BYTES - received
-
-                    chunk = ser.read(min(1024, remaining))
-
-                    if not chunk:
-                        raise TimeoutError(
-                            f"No data received for {READ_TIMEOUT} seconds."
+                while received_frames < TARGET_FRAMES:
+                    frame = read_exactly(ser, FRAME_SIZE)
+                    marker = frame[PAYLOAD_SIZE]
+                    if marker != FRAME_END_MARKER:
+                        raise RuntimeError(
+                            f"Invalid end marker in frame "
+                            f"{received_frames + 1}: "
+                            f"expected 0x{FRAME_END_MARKER:02X}, "
+                            f"received 0x{marker:02X}."
                         )
 
-                    output.write(chunk)
-                    received += len(chunk)
-
-                    print(
-                        f"\rReceived: {received}/{TARGET_BYTES}",
-                        end="",
-                        flush=True
-                    )
-
-    except KeyboardInterrupt:
-        print("\nCollection interrupted.")
-
-    except (serial.SerialException, TimeoutError) as exc:
-        print(f"\nError: {exc}", file=sys.stderr)
-
-    finally:
-        elapsed = time.perf_counter() - start_time
-
-        if os.path.exists(OUTPUT_FILE):
-            actual_size = os.path.getsize(OUTPUT_FILE)
-        else:
-            actual_size = 0
-
-        print(f"\nReceived: {received} bytes")
-        print(f"Saved: {actual_size} bytes")
-        print(f"Elapsed: {elapsed:.3f} seconds")
-        print(f"File: {os.path.abspath(OUTPUT_FILE)}")
-
-
-if __name__ == "__main__":
-    collect_to_file()
+                    

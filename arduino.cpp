@@ -1,8 +1,10 @@
+
 /**
  * @file    adc121s021_mosfet_burst_logger.ino
  * @brief   Deterministic 40 us MOSFET drive pulse followed by a 16-sample
  *          (0 us to 75 us, 5 us step) ADC121S021 capture, 12-bit bit-packing
- *          into 24 bytes, and 2 Mbps UART transmission on ATmega328P.
+ *          into 24 bytes, followed by a 0xA5 end-of-frame marker, and
+ *          1 Mbps UART transmission on ATmega328P.
  *
  * @hardware
  *   - MCU:          ATmega328P (Arduino Uno / Nano @ 16 MHz external clock)
@@ -16,14 +18,17 @@
  *   - Pin 5 (SDATA) -> D12 (PB4) : Serial data output (MISO)
  *   - Pin 6 (~CS)   -> D10 (PB2) : Active-low chip select / conversion start
  *   - MOSFET Gate   -> D8  (PB0) : Driven HIGH for 40 us, then held LOW during
- *                      acquisition and 2 Mbps UART transmission
+ *                      acquisition and UART transmission
  *
  * @timing (at 16 MHz F_CPU, 1 Timer1 tick = 62.5 ns, 5 us = 80 ticks)
  *   - MOSFET ON pulse:   40 us = 640 ticks (t = 0 us to 40 us)
- *   - Sample instants:   0, 5, 10, ..., 75 us relative to post-pulse start (16 samples)
+ *   - Sample instants:   0, 5, 10, ..., 75 us relative to post-pulse start
  *   - SPI clock rate:    4 MHz (F_CPU / 4); 16 SCLK cycles = 4.0 us per sample
- *   - Bit-packing:       16 x 12-bit samples -> 24 packed bytes (3 bytes per 2 samples)
- *   - UART TX (2 Mbps):  24 bytes x 10 bits/byte (8N1) = 240 bits -> 120 us on wire
+ *   - Bit-packing:       16 x 12-bit samples -> 24 packed bytes
+ *   - Frame marker:     1 byte (0xA5) appended after the 24-byte ADC payload
+ *   - UART frame:       25 bytes x 10 bits/byte (8N1) = 250 bits
+ *   - UART TX:          1 Mbps -> 250 us on wire
+ *   - Inter-cycle gap:  10 us after complete UART transmission
  */
 
 #include <Arduino.h>
@@ -36,6 +41,10 @@ constexpr uint8_t SAMPLE_COUNT = 16U;
 
 // Packed payload size: (16 samples * 12 bits) / 8 bits per byte = 24 bytes.
 constexpr uint8_t PACKED_BYTE_COUNT = (SAMPLE_COUNT * 12U) / 8U;
+
+// End-of-frame marker appended after the 24-byte ADC payload.
+// The receiver (collector.py) uses this byte to identify the end of each waveform.
+constexpr uint8_t FRAME_END_MARKER = 0xA5U;
 
 // Port B bit masks on ATmega328P (Arduino Uno / Nano).
 constexpr uint8_t MOSFET_BIT = PB0;  // Digital pin D8  : MOSFET gate control
@@ -86,9 +95,9 @@ uint16_t readADC12() {
 }
 
 /**
- * @brief   Busy-waits until 16-bit Timer1 (TCNT1) reaches or passes `target`.
- * @details Uses signed 16-bit difference `(int16_t)(TCNT1 - target) < 0` so
- *          comparisons remain valid across 16-bit counter wraparound (up to ~32,767 ticks).
+ * @brief   Busy-waits until 16-bit Timer1 (TCNT1) reaches or passes target.
+ * @details Uses signed 16-bit difference (int16_t)(TCNT1 - target) < 0 so
+ *          comparisons remain valid across 16-bit counter wraparound.
  * @param   target  Target Timer1 tick count.
  */
 static inline __attribute__((always_inline))
@@ -99,9 +108,8 @@ void waitUntil(uint16_t target) {
 }
 
 /**
- * @brief   Packs 16 twelve-bit samples (192 bits total) into 24 eight-bit bytes
- *          (192 bits total) with zero padding bits.
- * @details Mapping for each pair of samples `a = samples[i]` and `b = samples[i+1]`:
+ * @brief   Packs 16 twelve-bit samples (192 bits total) into 24 eight-bit bytes.
+ * @details Mapping for each pair of samples a = samples[i] and b = samples[i+1]:
  *            - txBuffer[p + 0] = a[11:4]
  *            - txBuffer[p + 1] = { a[3:0], b[11:8] }
  *            - txBuffer[p + 2] = b[7:0]
@@ -120,7 +128,7 @@ void packSamples() {
 }
 
 /**
- * @brief   Initializes GPIO pin states, 4 MHz hardware SPI, 2 Mbps Serial UART,
+ * @brief   Initializes GPIO pin states, 4 MHz hardware SPI, 1 Mbps Serial UART,
  *          and 16 MHz free-running Timer1.
  */
 void setup() {
@@ -137,8 +145,8 @@ void setup() {
   SPSR = 0U;
   SPCR = _BV(SPE) | _BV(MSTR);
 
-  // Configure UART at 2,000,000 baud (8N1) for fast post-burst payload transfer.
-  Serial.begin(2000000UL);
+  // Configure UART at 1,000,000 baud (8N1) for post-burst payload and marker transfer.
+  Serial.begin(1000000UL);
 
   // Configure Timer1 in normal free-running mode with prescaler = 1 (16 MHz -> 62.5 ns/tick).
   TCCR1A = 0U;
@@ -150,8 +158,12 @@ void setup() {
  * @brief   Executes one burst cycle:
  *            1. Drives MOSFET HIGH for 40 us (640 ticks) with interrupts masked.
  *            2. Turns MOSFET OFF and captures 16 ADC samples at 5 us intervals (0..75 us).
- *            3. Packs 16 x 12-bit samples into 24 bytes.
- *            4. Re-enables interrupts, sends 24 bytes at 2 Mbps, and waits until TX completes.
+ *            3. Stores each ADC result immediately in RAM.
+ *            4. Packs 16 x 12-bit samples into 24 bytes.
+ *            5. Re-enables interrupts and transmits the 24-byte payload at 1 Mbps.
+ *            6. Transmits 0xA5 as the end-of-frame marker.
+ *            7. Waits for the complete 25-byte transmission to finish.
+ *            8. Waits 10 us before starting the next MOSFET pulse.
  */
 void loop() {
   // Mask global interrupts during pulse generation and burst sampling to prevent jitter.
@@ -199,11 +211,25 @@ void loop() {
   // Re-enable interrupts after time-critical burst capture and packing finish.
   sei();
 
-  // Transmit the 24-byte packed frame over UART at 2,000,000 baud (~120 us on wire).
+  // Transmit the 24-byte packed ADC payload at 1,000,000 baud.
+  // 24 bytes x 10 bits (8N1) = 240 bits = approximately 240 us.
   Serial.write(txBuffer, sizeof(txBuffer));
 
-  // Block until all buffered bytes have physically shifted out of the UART transmitter.
+  // Transmit one end-of-frame marker after the ADC payload.
+  // The receiver identifies 0xA5 as the end of the current waveform.
+  // 1 marker byte x 10 bits (8N1) = approximately 10 us.
+  Serial.write(FRAME_END_MARKER);
+
+  // Block until all 25 bytes (24 payload + 1 marker) have physically left the UART.
   Serial.flush();
+
+  // Re-enable no interrupts during the final timing interval.
+  cli();
+
+  // Wait 10 us after the complete 25-byte UART transmission.
+  // Timer1 runs at 16 MHz: 10 us * 16 ticks/us = 160 ticks.
+  const uint16_t txDoneTick = TCNT1;
+  waitUntil(static_cast<uint16_t>(txDoneTick + 160U));
 
   // MOSFET remains LOW until the next loop iteration begins.
 }
