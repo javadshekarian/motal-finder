@@ -2,13 +2,14 @@
 from pathlib import Path
 import json
 import math
-from statistics import median
+import statistics
 
-FILE = Path("BASE.bin")
-OUTPUT = Path("base_model.json")
+INPUT_FILE = Path("BASE.bin")
+OUTPUT_FILE = Path("base_model.json")
 
-FRAME_SIZE = 24
 SAMPLE_COUNT = 16
+FRAME_SIZE = 24
+Z_THRESHOLD = 3.0
 
 
 def decode_frame(frame):
@@ -16,10 +17,8 @@ def decode_frame(frame):
 
     for i in range(0, FRAME_SIZE, 3):
         b0, b1, b2 = frame[i:i + 3]
-
         a = (b0 << 4) | (b1 >> 4)
         b = ((b1 & 0x0F) << 8) | b2
-
         samples.extend([a, b])
 
     return samples
@@ -29,103 +28,107 @@ def percentile(values, p):
     values = sorted(values)
 
     if len(values) == 1:
-        return values[0]
+        return float(values[0])
 
-    pos = (len(values) - 1) * p
-    low = math.floor(pos)
-    high = math.ceil(pos)
+    position = (len(values) - 1) * p
+    lower = math.floor(position)
+    upper = math.ceil(position)
 
-    if low == high:
-        return values[low]
+    if lower == upper:
+        return float(values[lower])
 
-    return values[low] + (values[high] - values[low]) * (pos - low)
+    fraction = position - lower
+
+    return (
+        values[lower] * (1.0 - fraction)
+        + values[upper] * fraction
+    )
 
 
 def calculate_statistics(values):
-    mean = sum(values) / len(values)
-    med = median(values)
-
-    deviations = [abs(x - med) for x in values]
-    mad = median(deviations)
-
-    variance = sum((x - mean) ** 2 for x in values) / len(values)
+    mean = statistics.mean(values)
+    median = statistics.median(values)
+    variance = statistics.pvariance(values)
     std = math.sqrt(variance)
 
+    deviations = [abs(x - median) for x in values]
+    mad = statistics.median(deviations)
+
+    minimum = min(values)
+    maximum = max(values)
+
     return {
-        "mean": round(mean, 4),
-        "median": round(med, 4),
-        "std": round(std, 4),
-        "mad": round(mad, 4),
-        "p05": round(percentile(values, 0.05), 4),
-        "p95": round(percentile(values, 0.95), 4),
-        "min": min(values),
-        "max": max(values),
-        "range": max(values) - min(values),
+        "active": std > 0.0,
+        "mean": mean,
+        "median": median,
+        "variance": variance,
+        "std": std,
+        "mad": mad,
+        "p05": percentile(values, 0.05),
+        "p95": percentile(values, 0.95),
+        "min": minimum,
+        "max": maximum,
+        "range": maximum - minimum,
+        "threshold": Z_THRESHOLD * std
     }
 
 
 def main():
-    raw = FILE.read_bytes()
+    print("Loading BASE data...")
 
-    frame_count = len(raw) // FRAME_SIZE
-    remainder = len(raw) % FRAME_SIZE
+    if not INPUT_FILE.exists():
+        raise FileNotFoundError(
+            f"BASE file not found: {INPUT_FILE}"
+        )
 
-    if remainder:
-        print(f"Warning: {remainder} trailing bytes ignored")
+    raw_data = INPUT_FILE.read_bytes()
+
+    if len(raw_data) % FRAME_SIZE != 0:
+        raise ValueError(
+            f"Invalid BASE file size: {len(raw_data)} bytes. "
+            f"Expected a multiple of {FRAME_SIZE}."
+        )
+
+    frame_count = len(raw_data) // FRAME_SIZE
 
     if frame_count == 0:
-        raise RuntimeError("No valid frames found")
-
-    data = [[] for _ in range(SAMPLE_COUNT)]
-
-    for i in range(frame_count):
-        offset = i * FRAME_SIZE
-        frame = raw[offset:offset + FRAME_SIZE]
-
-        samples = decode_frame(frame)
-
-        for j, value in enumerate(samples):
-            data[j].append(value)
-
-    model = {
-        "version": 1,
-        "frame_count": frame_count,
-        "sample_count": SAMPLE_COUNT,
-        "sample_interval_us": 5,
-        "adc_bits": 12,
-        "samples": {}
-    }
+        raise ValueError("BASE file is empty.")
 
     print(f"Frames analyzed: {frame_count}")
-    print()
 
+    sample_values = [[] for _ in range(SAMPLE_COUNT)]
+
+    for offset in range(0, len(raw_data), FRAME_SIZE):
+        frame = raw_data[offset:offset + FRAME_SIZE]
+        samples = decode_frame(frame)
+
+        for i, value in enumerate(samples):
+            sample_values[i].append(value)
+
+    model_samples = {}
+
+    print()
     print(
-        f"{'Sample':>7} {'Mean':>10} {'Std':>9} "
-        f"{'MAD':>9} {'P05':>9} {'P95':>9} {'Status':>10}"
+        f"{'Sample':>7} "
+        f"{'Mean':>10} "
+        f"{'Variance':>10} "
+        f"{'Std':>9} "
+        f"{'MAD':>9} "
+        f"{'P05':>9} "
+        f"{'P95':>9} "
+        f"{'Status':>10}"
     )
 
-    print("-" * 75)
-
-    for i, values in enumerate(data):
+    for i, values in enumerate(sample_values, start=1):
         stats = calculate_statistics(values)
+        model_samples[str(i)] = stats
 
-        # Samples with no variation are disabled.
-        active = stats["std"] > 0
-
-        # Initial anomaly threshold: 3 standard deviations.
-        threshold = 3.0 * stats["std"]
-
-        model["samples"][str(i + 1)] = {
-            **stats,
-            "threshold": round(threshold, 4),
-            "active": active
-        }
-
-        status = "ACTIVE" if active else "DISABLED"
+        status = "ACTIVE" if stats["active"] else "DISABLED"
 
         print(
-            f"{i + 1:7d} "
+            f"{i:7d} "
             f"{stats['mean']:10.2f} "
+            f"{stats['variance']:10.2f} "
             f"{stats['std']:9.2f} "
             f"{stats['mad']:9.2f} "
             f"{stats['p05']:9.2f} "
@@ -133,14 +136,32 @@ def main():
             f"{status:>10}"
         )
 
-    OUTPUT.write_text(
+    model = {
+        "sample_count": SAMPLE_COUNT,
+        "frame_count": frame_count,
+        "frame_size": FRAME_SIZE,
+        "input_file": str(INPUT_FILE),
+        "samples": model_samples
+    }
+
+    OUTPUT_FILE.write_text(
         json.dumps(model, indent=4),
         encoding="utf-8"
     )
 
+    active_count = sum(
+        1 for sample in model_samples.values()
+        if sample["active"]
+    )
+
     print()
-    print(f"Model saved: {OUTPUT}")
+    print(f"Active samples: {active_count}/{SAMPLE_COUNT}")
+    print(f"Model saved: {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        print(f"\nERROR: {e}")
+        raise

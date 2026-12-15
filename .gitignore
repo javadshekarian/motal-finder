@@ -2,3 +2,4 @@
 .env
 vscode-backup
 BASE.bin
+base_model.json

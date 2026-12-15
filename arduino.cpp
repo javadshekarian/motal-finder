@@ -44,7 +44,7 @@ constexpr uint8_t MOSFET_BIT = PB0;
 constexpr uint8_t CS_BIT     = PB2;
 
 // Timer1 tick counts at 16 MHz.
-constexpr uint16_t MOSFET_ON_TICKS   = 640U;
+constexpr uint16_t MOSFET_ON_TICKS = 960U;
 constexpr uint16_t SAMPLE_STEP_TICKS = 80U;
 
 // Lead compensation before each scheduled sample boundary.
