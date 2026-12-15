@@ -1,537 +1,209 @@
-import serial
-import numpy as np
-import subprocess
+
+from pathlib import Path
+import json
 import math
-import struct
-import threading
-import queue
-
-PORT = "/dev/ttyACM0"
-BAUDRATE = 1000000
-
-PHASES = 64
-
-MODEL_FILE = "METAL_MODEL.npz"
-
-AI_SAMPLES = 3
-
-SAMPLE_RATE = 44100
-BEEP_DURATION = 0.06
-
-BEEP_VOLUME = 0.10
-LOUD_BEEP_VOLUME = 0.20
-
-
-model = np.load(
-    MODEL_FILE
-)
-
-mean = model["mean"].astype(
-    np.float32
-)
-
-components = model[
-    "components"
-].astype(
-    np.float32
-)
-
-eigenvalues = model[
-    "eigenvalues"
-].astype(
-    np.float32
-)
-
-q_threshold = float(
-    model["q_threshold"]
-)
-
-t2_threshold = float(
-    model["t2_threshold"]
-)
-
-combined_threshold = float(
-    model["combined_threshold"]
-)
-
-model_phases = int(
-    model["phases"]
-)
-
-components_count = int(
-    model["components_count"]
-)
-
-if model_phases != PHASES:
-
-    raise RuntimeError(
-        "Model phase count does not match detector"
-    )
-
-if components.shape != (
-    PHASES,
-    components_count
-):
-
-    raise RuntimeError(
-        "Invalid PCA component shape"
-    )
-
-if len(eigenvalues) != components_count:
-
-    raise RuntimeError(
-        "Invalid PCA eigenvalue count"
-    )
-
-print(
-    f"Q threshold: {q_threshold:.6f}"
-)
-
-print(
-    f"T2 threshold: {t2_threshold:.6f}"
-)
-
-print(
-    f"Combined threshold: "
-    f"{combined_threshold:.6f}"
-)
-
-print(
-    f"Components: {components_count}"
-)
-
-print()
-
-
-ser = serial.Serial(
-    PORT,
-    BAUDRATE,
-    timeout=1
-)
-
-ser.reset_input_buffer()
-
-ai_queue = queue.Queue(
-    maxsize=AI_SAMPLES
-)
-
-
-def calculate_scores(
-    waveform
-):
-
-    centered = (
-        waveform -
-        mean
-    )
-
-    latent = (
-        centered @
-        components
-    )
-
-    reconstructed = (
-        latent @
-        components.T
-    )
-
-    residual = (
-        centered -
-        reconstructed
-    )
-
-    q_score = float(
-        np.sum(
-            residual *
-            residual
-        )
-    )
-
-    t2_score = float(
-        np.sum(
-            (
-                latent *
-                latent
-            ) /
-            np.maximum(
-                eigenvalues,
-                1e-6
-            )
-        )
-    )
-
-    q_ratio = (
-        q_score /
-        max(
-            q_threshold,
-            1e-12
-        )
-    )
-
-    t2_ratio = (
-        t2_score /
-        max(
-            t2_threshold,
-            1e-12
-        )
-    )
-
-    combined_score = max(
-        q_ratio,
-        t2_ratio
-    )
-
-    return (
-        q_score,
-        t2_score,
-        combined_score
-    )
-
-
-def beep_worker():
-
-    scores = []
-
-    while True:
-
-        score = ai_queue.get()
-
-        scores.append(score)
-
-        if len(scores) < AI_SAMPLES:
-
-            ai_queue.task_done()
-
-            continue
-
-        average_score = float(
-            np.mean(scores)
-        )
-
-        peak_score = float(
-            np.max(scores)
-        )
-
-        detection = (
-            peak_score >
-            combined_threshold
-        )
-
-        print(
-            f"Score: {average_score:.6f} | "
-            f"Peak: {peak_score:.6f} | "
-            f"Threshold: {combined_threshold:.6f} | "
-            f"DETECTION: {detection}",
-            flush=True
-        )
-
-        if detection:
-
-            ratio = max(
-                1.0,
-                min(
-                    peak_score /
-                    max(
-                        combined_threshold,
-                        1e-12
-                    ),
-                    4.0
-                )
-            )
-
-            frequency = int(
-                min(
-                    2500,
-                    500 +
-                    ratio * 500
-                )
-            )
-
-            if ratio > 2.0:
-
-                beep_volume = (
-                    LOUD_BEEP_VOLUME
-                )
-
-            else:
-
-                beep_volume = (
-                    BEEP_VOLUME
-                )
-
-            samples = int(
-                SAMPLE_RATE *
-                BEEP_DURATION
-            )
-
-            fade_samples = int(
-                SAMPLE_RATE *
-                0.004
-            )
-
-            audio = bytearray()
-
-            for i in range(samples):
-
-                if i < fade_samples:
-
-                    envelope = (
-                        i /
-                        fade_samples
-                    )
-
-                elif (
-                    i >=
-                    samples -
-                    fade_samples
-                ):
-
-                    envelope = (
-                        samples -
-                        i
-                    ) / fade_samples
-
-                else:
-
-                    envelope = 1.0
-
-                value = int(
-                    32767
-                    * beep_volume
-                    * envelope
-                    * math.sin(
-                        2
-                        * math.pi
-                        * frequency
-                        * i
-                        / SAMPLE_RATE
-                    )
-                )
-
-                audio.extend(
-                    struct.pack(
-                        "<h",
-                        value
-                    )
-                )
-
-            process = subprocess.Popen(
-                [
-                    "aplay",
-                    "-q",
-                    "-f",
-                    "S16_LE",
-                    "-r",
-                    str(SAMPLE_RATE),
-                    "-c",
-                    "1"
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-
-            try:
-
-                process.communicate(
-                    bytes(audio)
-                )
-
-            except Exception:
-
-                process.kill()
-
-        scores.clear()
-
-        ai_queue.task_done()
-
-
-audio_thread = threading.Thread(
-    target=beep_worker,
-    daemon=True
-)
-
-audio_thread.start()
-
-
-buffer = bytearray()
-
-waveform = np.empty(
-    PHASES,
-    dtype=np.float32
-)
-
-synced = False
-phase_index = 0
-wave_count = 0
-
-
-def find_sync():
-
-    global buffer
-
-    required = 16
-
-    if len(buffer) < required:
+import time
+import serial
+
+MODEL_FILE = Path("base_model.json")
+SERIAL_PORT = "/dev/ttyACM0"
+BAUDRATE = 2_000_000
+
+WINDOW_MS = 500
+
+FRAME_DATA_SIZE = 24
+WIRE_FRAME_SIZE = 25
+SAMPLE_COUNT = 16
+
+SYNC_MARKER = 0xA5
+SYNC_COUNT = 3
+
+Z_THRESHOLD = 3.0
+
+def load_model():
+    print("Loading base model...")
+    if not MODEL_FILE.exists():
+        raise FileNotFoundError(MODEL_FILE)
+
+    model = json.loads(MODEL_FILE.read_text(encoding="utf-8"))
+    if model["sample_count"] != SAMPLE_COUNT:
+        raise ValueError("Invalid sample count in model")
+
+    active_samples = []
+    for i in range(1, SAMPLE_COUNT + 1):
+        sample = model["samples"][str(i)]
+        if sample["active"]:
+            std = sample["std"]
+            if std <= 0:
+                raise ValueError(f"Invalid std for sample {i}")
+            active_samples.append({
+                "index": i,
+                "mean": sample["mean"],
+                "std": std
+            })
+
+    if not active_samples:
+        raise ValueError("Model has no active samples")
+
+    print(f"Model loaded: {len(active_samples)} active samples")
+    print(f"Base waves: {model['frame_count']}")
+    print()
+
+    return active_samples
+
+def decode_frame(frame):
+    samples = []
+    for i in range(0, FRAME_DATA_SIZE, 3):
+        b0, b1, b2 = frame[i:i + 3]
+        a = (b0 << 4) | (b1 >> 4)
+        b = ((b1 & 0x0F) << 8) | b2
+        samples.extend([a, b])
+    return samples
+
+class FrameParser:
+    def __init__(self):
+        self.buffer = bytearray()
+        self.synced = False
+        self.total_frames = 0
+        self.dropped_bytes = 0
+
+    def find_sync(self):
+        required = SYNC_COUNT * WIRE_FRAME_SIZE
+        if len(self.buffer) < required:
+            return False
+
+        for start in range(len(self.buffer) - required + 1):
+            valid = True
+            for n in range(SYNC_COUNT):
+                marker_pos = start + n * WIRE_FRAME_SIZE + FRAME_DATA_SIZE
+                if self.buffer[marker_pos] != SYNC_MARKER:
+                    valid = False
+                    break
+
+            if valid:
+                self.dropped_bytes += start
+                del self.buffer[:start]
+                self.synced = True
+                return True
+
+        keep = required - 1
+        if len(self.buffer) > keep:
+            remove = len(self.buffer) - keep
+            self.dropped_bytes += remove
+            del self.buffer[:remove]
 
         return False
 
-    max_offset = (
-        len(buffer) -
-        required +
-        1
+    def feed(self, data):
+        self.buffer.extend(data)
+        frames = []
+
+        while True:
+            if not self.synced:
+                if not self.find_sync():
+                    break
+
+            if len(self.buffer) < WIRE_FRAME_SIZE:
+                break
+
+            if self.buffer[FRAME_DATA_SIZE] != SYNC_MARKER:
+                self.synced = False
+                continue
+
+            frame = bytes(self.buffer[:FRAME_DATA_SIZE])
+            del self.buffer[:WIRE_FRAME_SIZE]
+            frames.append(decode_frame(frame))
+            self.total_frames += 1
+
+        return frames
+
+def analyze_wave(samples, model):
+    squared_z = 0.0
+    max_z = 0.0
+    outliers = 0
+
+    for item in model:
+        index = item["index"] - 1
+        value = samples[index]
+        z = abs(value - item["mean"]) / item["std"]
+        squared_z += z * z
+        max_z = max(max_z, z)
+        if z > Z_THRESHOLD:
+            outliers += 1
+
+    score = math.sqrt(squared_z / len(model))
+    return {
+        "score": score,
+        "max_z": max_z,
+        "outliers": outliers
+    }
+
+def report_window(wave_results, window_number, total_waves):
+    if not wave_results:
+        print(f"[{window_number:06d}] No complete waves | Total: {total_waves}")
+        return
+
+    scores = [x["score"] for x in wave_results]
+    average_score = sum(scores) / len(scores)
+    max_score = max(scores)
+    flagged = sum(1 for x in wave_results if x["outliers"] > 0)
+
+    print(
+        f"[{window_number:06d}] "
+        f"Waves: {len(wave_results):4d} | "
+        f"Avg Score: {average_score:6.2f} | "
+        f"Max Score: {max_score:6.2f} | "
+        f"Flagged: {flagged:4d} | "
+        f"Total: {total_waves}"
     )
 
-    for offset in range(
-        max_offset
-    ):
+def main():
+    model = load_model()
 
-        valid = True
+    print(f"Opening serial: {SERIAL_PORT}")
+    print(f"Baudrate: {BAUDRATE}")
+    print(f"Window: {WINDOW_MS} ms")
+    print()
 
-        for i in range(8):
+    parser = FrameParser()
+    window_number = 0
+    total_waves = 0
 
-            packet = (
-                buffer[
-                    offset +
-                    i * 2
-                ]
-                |
-                (
-                    buffer[
-                        offset +
-                        i * 2 +
-                        1
-                    ]
-                    << 8
-                )
-            )
+    with serial.Serial(
+        SERIAL_PORT,
+        BAUDRATE,
+        timeout=0.001
+    ) as ser:
+        print("Serial connected.")
+        print("Waiting for synchronization...")
+        print()
 
-            phase = (
-                packet >> 10
-            ) & 0x3F
+        while True:
+            deadline = time.monotonic() + WINDOW_MS / 1000.0
+            wave_results = []
 
-            if phase != i:
+            while time.monotonic() < deadline:
+                waiting = ser.in_waiting
+                chunk = ser.read(min(waiting, 4096) if waiting else 1)
 
-                valid = False
+                if not chunk:
+                    continue
 
-                break
+                frames = parser.feed(chunk)
 
-        if valid:
+                for samples in frames:
+                    result = analyze_wave(samples, model)
+                    wave_results.append(result)
+                    total_waves += 1
 
-            if offset:
+            window_number += 1
+            report_window(wave_results, window_number, total_waves)
 
-                del buffer[
-                    :offset
-                ]
-
-            return True
-
-    if len(buffer) > 1:
-
-        del buffer[:-1]
-
-    return False
-
-
-while True:
-
-    data = ser.read(4096)
-
-    if not data:
-
-        continue
-
-    buffer.extend(data)
-
-    if not synced:
-
-        synced = find_sync()
-
-        if not synced:
-
-            continue
-
-        phase_index = 0
-
-    while synced and len(buffer) >= 2:
-
-        packet = (
-            buffer[0]
-            |
-            (
-                buffer[1]
-                << 8
-            )
-        )
-
-        value = (
-            packet &
-            0x03FF
-        )
-
-        phase = (
-            packet >> 10
-        ) & 0x3F
-
-        del buffer[:2]
-
-        if phase_index < PHASES:
-
-            expected_phase = (
-                phase_index
-            )
-
-            if phase != expected_phase:
-
-                synced = False
-                phase_index = 0
-
-                break
-
-            waveform[
-                phase_index
-            ] = value
-
-            phase_index += 1
-
-        else:
-
-            if phase != 0:
-
-                synced = False
-                phase_index = 0
-
-                break
-
-            q_score, t2_score, combined_score = (
-                calculate_scores(
-                    waveform
-                )
-            )
-
-            wave_count += 1
-
-            print(
-                f"Wave: {wave_count} | "
-                f"Q: {q_score:.6f} | "
-                f"T2: {t2_score:.6f} | "
-                f"Score: {combined_score:.6f}",
-                flush=True
-            )
-
-            try:
-
-                ai_queue.put_nowait(
-                    combined_score
-                )
-
-            except queue.Full:
-
-                pass
-
-            waveform[0] = value
-
-            phase_index = 1
-
-
-ser.close()
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nAnalyzer stopped.")
+    except Exception as e:
+        print(f"\nERROR: {e}")
+        raise

@@ -1,128 +1,145 @@
 
 from pathlib import Path
-import numpy as np
+import json
+import math
+from statistics import median
 
-INPUT_FILE = Path("model/BASE.bin")
-OUTPUT_NPZ = Path("model/BASE_model.npz")
-OUTPUT_CSV = Path("model/BASE_model.csv")
+FILE = Path("BASE.bin")
+OUTPUT = Path("base_model.json")
 
+FRAME_SIZE = 24
 SAMPLE_COUNT = 16
-BYTES_PER_FRAME = 24
-
-FEATURES = [
-    "valid_count",
-    "mean",
-    "median",
-    "std",
-    "variance",
-    "min",
-    "max",
-    "range",
-    "min_diff",
-    "max_diff",
-    "min_count",
-    "max_count",
-    "p05",
-    "p95",
-]
 
 
-def load_base(path):
-    raw = np.fromfile(path, dtype=np.uint8)
-    if len(raw) % BYTES_PER_FRAME != 0:
-        raise ValueError(f"Invalid BASE.bin size: {len(raw)} bytes")
+def decode_frame(frame):
+    samples = []
 
-    frames = raw.reshape(-1, BYTES_PER_FRAME)
-    data = np.empty((len(frames), SAMPLE_COUNT), dtype=np.float64)
+    for i in range(0, FRAME_SIZE, 3):
+        b0, b1, b2 = frame[i:i + 3]
 
-    for i in range(0, SAMPLE_COUNT, 2):
-        j = (i // 2) * 3
+        a = (b0 << 4) | (b1 >> 4)
+        b = ((b1 & 0x0F) << 8) | b2
 
-        b0 = frames[:, j].astype(np.uint16)
-        b1 = frames[:, j + 1].astype(np.uint16)
-        b2 = frames[:, j + 2].astype(np.uint16)
+        samples.extend([a, b])
 
-        data[:, i] = (b0 << 4) | (b1 >> 4)
-        data[:, i + 1] = ((b1 & 0x0F) << 8) | b2
-
-    data[data[:, 0] >= 4090, 0] = np.nan
-    return data
+    return samples
 
 
-def build_model(data):
-    matrix = []
-    column_names = []
+def percentile(values, p):
+    values = sorted(values)
 
-    for sample_index in range(SAMPLE_COUNT):
-        values = data[:, sample_index]
-        values = values[np.isfinite(values)]
+    if len(values) == 1:
+        return values[0]
 
-        if len(values) == 0:
-            raise ValueError(f"No valid data for sample {sample_index}")
+    pos = (len(values) - 1) * p
+    low = math.floor(pos)
+    high = math.ceil(pos)
 
-        mean = np.mean(values)
-        minimum = np.min(values)
-        maximum = np.max(values)
-        std = np.std(values, ddof=1) if len(values) > 1 else 0.0
+    if low == high:
+        return values[low]
 
-        stats = [
-            len(values),
-            mean,
-            np.median(values),
-            std,
-            np.var(values, ddof=1) if len(values) > 1 else 0.0,
-            minimum,
-            maximum,
-            maximum - minimum,
-            minimum - mean,
-            maximum - mean,
-            np.count_nonzero(values == minimum),
-            np.count_nonzero(values == maximum),
-            np.percentile(values, 5),
-            np.percentile(values, 95),
-        ]
+    return values[low] + (values[high] - values[low]) * (pos - low)
 
-        matrix.extend(stats)
-        column_names.extend(
-            f"T{sample_index:02d}_{feature}"
-            for feature in FEATURES
-        )
 
-    return np.array([matrix]), np.array(column_names)
+def calculate_statistics(values):
+    mean = sum(values) / len(values)
+    med = median(values)
+
+    deviations = [abs(x - med) for x in values]
+    mad = median(deviations)
+
+    variance = sum((x - mean) ** 2 for x in values) / len(values)
+    std = math.sqrt(variance)
+
+    return {
+        "mean": round(mean, 4),
+        "median": round(med, 4),
+        "std": round(std, 4),
+        "mad": round(mad, 4),
+        "p05": round(percentile(values, 0.05), 4),
+        "p95": round(percentile(values, 0.95), 4),
+        "min": min(values),
+        "max": max(values),
+        "range": max(values) - min(values),
+    }
 
 
 def main():
-    data = load_base(INPUT_FILE)
-    matrix, column_names = build_model(data)
+    raw = FILE.read_bytes()
 
-    np.savez(
-        OUTPUT_NPZ,
-        matrix=matrix,
-        columns=column_names,
+    frame_count = len(raw) // FRAME_SIZE
+    remainder = len(raw) % FRAME_SIZE
+
+    if remainder:
+        print(f"Warning: {remainder} trailing bytes ignored")
+
+    if frame_count == 0:
+        raise RuntimeError("No valid frames found")
+
+    data = [[] for _ in range(SAMPLE_COUNT)]
+
+    for i in range(frame_count):
+        offset = i * FRAME_SIZE
+        frame = raw[offset:offset + FRAME_SIZE]
+
+        samples = decode_frame(frame)
+
+        for j, value in enumerate(samples):
+            data[j].append(value)
+
+    model = {
+        "version": 1,
+        "frame_count": frame_count,
+        "sample_count": SAMPLE_COUNT,
+        "sample_interval_us": 5,
+        "adc_bits": 12,
+        "samples": {}
+    }
+
+    print(f"Frames analyzed: {frame_count}")
+    print()
+
+    print(
+        f"{'Sample':>7} {'Mean':>10} {'Std':>9} "
+        f"{'MAD':>9} {'P05':>9} {'P95':>9} {'Status':>10}"
     )
 
-    np.savetxt(
-        OUTPUT_CSV,
-        matrix,
-        delimiter=",",
-        header=",".join(column_names),
-        comments="",
-        fmt="%.6f",
-    )
+    print("-" * 75)
 
-    print(f"Input frames : {len(data)}")
-    print(f"Sample count : {SAMPLE_COUNT}")
-    print(f"Model shape  : {matrix.shape}")
-    print(f"Features     : {len(column_names)}")
-    print(f"Saved        : {OUTPUT_NPZ}")
-    print(f"Saved        : {OUTPUT_CSV}")
+    for i, values in enumerate(data):
+        stats = calculate_statistics(values)
 
-    print("\nMean values:")
-    for i in range(SAMPLE_COUNT):
+        # Samples with no variation are disabled.
+        active = stats["std"] > 0
+
+        # Initial anomaly threshold: 3 standard deviations.
+        threshold = 3.0 * stats["std"]
+
+        model["samples"][str(i + 1)] = {
+            **stats,
+            "threshold": round(threshold, 4),
+            "active": active
+        }
+
+        status = "ACTIVE" if active else "DISABLED"
+
         print(
-            f"T{i:02d}: "
-            f"{matrix[0, i * len(FEATURES) + 1]:.3f}"
+            f"{i + 1:7d} "
+            f"{stats['mean']:10.2f} "
+            f"{stats['std']:9.2f} "
+            f"{stats['mad']:9.2f} "
+            f"{stats['p05']:9.2f} "
+            f"{stats['p95']:9.2f} "
+            f"{status:>10}"
         )
+
+    OUTPUT.write_text(
+        json.dumps(model, indent=4),
+        encoding="utf-8"
+    )
+
+    print()
+    print(f"Model saved: {OUTPUT}")
 
 
 if __name__ == "__main__":
